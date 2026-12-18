@@ -1,4 +1,4 @@
-.PHONY: test lint ingest-cisa ingest-epss
+.PHONY: test lint ingest-cisa ingest-epss ingest-osv
 
 # Run the deterministic VulnLake test suite.
 test:
@@ -15,3 +15,7 @@ ingest-cisa:
 # Retrieve the live FIRST EPSS bulk score set and persist it to Bronze.
 ingest-epss:
 	.venv/bin/python -m vulnlake.cli ingest-epss
+
+# Retrieve the live OSV PyPI archive and persist it to Bronze.
+ingest-osv:
+	.venv/bin/python -m vulnlake.cli ingest-osv

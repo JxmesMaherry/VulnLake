@@ -5,6 +5,7 @@ import argparse
 from vulnlake.config import settings
 from vulnlake.ingestion.cisa import ingest_cisa_kev
 from vulnlake.ingestion.epss import ingest_epss
+from vulnlake.ingestion.osv import ingest_osv
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,6 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     #
     # vulnlake ingest-cisa
     # vulnlake ingest-epss
+    # vulnlake ingest-osv
     subparsers = parser.add_subparsers(
         dest="command",
         required=True,
@@ -38,6 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "ingest-epss",
         help="Ingest the FIRST EPSS daily score set into the Bronze layer.",
+    )
+
+    # OSV PyPI bulk advisory ingestion command.
+    subparsers.add_parser(
+        "ingest-osv",
+        help="Ingest the OSV PyPI advisory archive into the Bronze layer.",
     )
 
     return parser
@@ -60,6 +68,9 @@ def main() -> None:
 
     elif args.command == "ingest-epss":
         run = ingest_epss(settings)
+
+    elif args.command == "ingest-osv":
+        run = ingest_osv(settings)
 
     else:
         # argparse currently prevents unsupported values from reaching this

@@ -9,7 +9,7 @@
 ![Status](https://img.shields.io/badge/status-active%20development-orange)
 
 > VulnLake is being built as a production-shaped portfolio project spanning data engineering, cloud architecture, DevSecOps and cybersecurity.  
-> The current system runs locally and already provides tested, idempotent Bronze ingestion for CISA KEV and FIRST EPSS. The roadmap extends this foundation into Silver/Gold analytics, OSV enrichment, AWS-shaped orchestration, observability and Infrastructure as Code.
+> The current system runs locally and already provides tested, idempotent Bronze ingestion for CISA KEV, FIRST EPSS and the OSV PyPI bulk archive. The roadmap extends this foundation into Silver/Gold analytics, AWS-shaped orchestration, observability and Infrastructure as Code.
 
 ---
 
@@ -53,6 +53,7 @@ VulnLake is under active development.
 
 - CISA Known Exploited Vulnerabilities ingestion
 - FIRST EPSS bulk-score ingestion
+- OSV PyPI bulk ZIP ingestion with bounded download and archive validation
 - shared HTTP source client
 - bounded retry behaviour
 - exponential backoff
@@ -74,12 +75,12 @@ VulnLake is under active development.
 
 ## Next
 
-- OSV ingestion
-- canonical CVE Silver model
+- CI validation and portable storage boundary
+- canonical CVE and OSV advisory Silver models
 - source deduplication and aliases
 - Parquet storage boundaries
 - DuckDB analytical storage
-- dbt transformations and model tests
+- SQL transformations and model tests (dbt optional after models stabilize)
 - Gold vulnerability-risk snapshots
 - freshness and schema-drift checks
 - volume anomaly detection
@@ -108,21 +109,24 @@ VulnLake is under active development.
 flowchart TD
     CISA["CISA KEV<br/>JSON"] --> HTTP["Shared HTTP Client"]
     EPSS["FIRST EPSS<br/>CSV.GZ"] --> HTTP
+    OSV["OSV PyPI<br/>ZIP"] --> HTTP
 
-    HTTP --> VALIDATE["Source Contract Validation"]
-
-    VALIDATE --> HASH["SHA-256 Fingerprint"]
-
-    HASH --> BRONZE["Bronze Store<br/>Immutable Raw Snapshots"]
+    HTTP -->|Complete download| HASH["SHA-256 Fingerprint"]
+    HTTP -->|Download failed| FAILED["failed"]
+    HASH --> VALIDATE["Source Contract Validation"]
+    VALIDATE -->|Rejected| FAILED
+    VALIDATE -->|Accepted| BRONZE["Bronze Store<br/>Raw Snapshots"]
 
     BRONZE --> CISA_RAW["CISA<br/>&lt;checksum&gt;.json"]
     BRONZE --> EPSS_RAW["EPSS<br/>&lt;checksum&gt;.csv.gz"]
+    BRONZE --> OSV_RAW["OSV PyPI<br/>&lt;checksum&gt;.zip"]
 
-    VALIDATE --> RUNS["Pipeline Run Metadata"]
-
-    RUNS --> SUCCESS["success"]
-    RUNS --> DUPLICATE["skipped_duplicate"]
-    RUNS --> FAILED["failed"]
+    BRONZE -->|New snapshot| SUCCESS["success"]
+    BRONZE -->|Already stored| DUPLICATE["skipped_duplicate"]
+    BRONZE -->|Write failed| FAILED
+    SUCCESS --> RUNS["One JSON record per run"]
+    DUPLICATE --> RUNS
+    FAILED --> RUNS
 ```
 
 The Bronze layer preserves the exact source representation.
@@ -130,6 +134,8 @@ The Bronze layer preserves the exact source representation.
 CISA remains JSON.
 
 EPSS remains gzip-compressed CSV.
+
+OSV PyPI remains its original ZIP archive.
 
 Parsing is used to **validate** a source before promotion into the valid Bronze snapshot namespace; it does not destructively rewrite the original source.
 
@@ -148,14 +154,14 @@ flowchart LR
     OSV --> BRONZE
 
     BRONZE["BRONZE<br/>Raw immutable snapshots"]
-    SILVER["SILVER<br/>Typed + canonical CVEs"]
+    SILVER["SILVER<br/>Typed CVEs + OSV advisories"]
     GOLD["GOLD<br/>Risk marts + aggregates"]
 
     BRONZE --> SILVER
     SILVER --> GOLD
 
     GOLD --> ANALYTICS["DuckDB + Parquet"]
-    ANALYTICS --> DBT["dbt + quality gates"]
+    ANALYTICS --> DBT["SQL + quality gates"]
     DBT --> DASH["Static intelligence dashboard"]
 ```
 
@@ -216,7 +222,7 @@ Planned outputs include:
 |---|---|---:|---|
 | CISA KEV | Is this vulnerability known to be exploited? | JSON | **Implemented** |
 | FIRST EPSS | How likely is exploitation? | CSV.GZ | **Implemented** |
-| OSV | Which open-source packages/ecosystems are affected? | API / structured data | **Planned** |
+| OSV PyPI | Which Python packages are affected? | ZIP of JSON advisories | **Implemented (PyPI scope)** |
 
 The sources intentionally provide different signals.
 
@@ -241,6 +247,7 @@ For example:
 ```text
 data/bronze/cisa_kev/snapshots/<sha256>.json
 data/bronze/epss/snapshots/<sha256>.csv.gz
+data/bronze/osv_pypi/snapshots/<sha256>.zip
 ```
 
 This creates a direct relationship between:
@@ -348,6 +355,20 @@ EPSS validation includes:
 - percentile range `0..1`
 - non-empty dataset
 
+The OSV PyPI adapter accepts a direct HTTPS download of up to 128 MiB by
+default. It rejects redirects, partial responses and unexpected HTTP encoding.
+It reads the ZIP in memory without extracting files to disk.
+
+- The archive must contain 1 to 100,000 regular JSON files at its root.
+- Each file can expand to 8 MiB, with a 512 MiB limit across the archive.
+- Each advisory must have a unique ID matching its filename and a valid UTC
+  modification timestamp. The ZIP reader also checks each file's CRC.
+
+The adapter preserves withdrawn advisories and records without a CVE.
+Detailed package and version validation belongs in Silver.
+See [ADR-001](docs/architecture/ADR-001-osv-pypi-bronze.md) for the configurable
+limits, trade-offs and live verification results.
+
 Malformed sources are rejected before entering the valid Bronze snapshot namespace.
 
 ---
@@ -392,7 +413,7 @@ Transient conditions can be retried:
 transport failures
 ```
 
-Retries are bounded and use backoff.
+Retries are bounded and use backoff, with a maximum delay of 30 seconds between attempts.
 
 Permanent failures are not retried indefinitely.
 
@@ -419,6 +440,7 @@ VulnLake/
 │
 ├── docs/
 │   └── architecture/
+│       └── ADR-001-osv-pypi-bronze.md
 │
 ├── src/
 │   └── vulnlake/
@@ -428,7 +450,8 @@ VulnLake/
 │       ├── ingestion/
 │       │   ├── cisa.py
 │       │   ├── epss.py
-│       │   └── http.py
+│       │   ├── http.py
+│       │   └── osv.py
 │       │
 │       ├── models/
 │       │   └── source_run.py
@@ -443,6 +466,7 @@ VulnLake/
 │           └── hashing.py
 │
 ├── tests/
+│   ├── conftest.py
 │   ├── fixtures/
 │   ├── integration/
 │   └── unit/
@@ -535,6 +559,16 @@ make ingest-cisa
 make ingest-epss
 ```
 
+## Ingest OSV PyPI
+
+```bash
+make ingest-osv
+```
+
+This retrieves the current official PyPI ZIP. The dataset may change between live
+runs; a duplicate is skipped only if the downloaded ZIP is byte-identical.
+Offline automated tests do not contact this service.
+
 ## View CLI commands
 
 ```bash
@@ -578,9 +612,9 @@ fixture
     ↓
 source adapter
     ↓
-contract validation
-    ↓
 SHA-256
+    ↓
+contract validation
     ↓
 Bronze persistence
     ↓
@@ -606,6 +640,12 @@ VULNLAKE_EPSS_SCORES_URL=https://epss.empiricalsecurity.com/epss_scores-current.
 
 VULNLAKE_HTTP_MAX_ATTEMPTS=3
 VULNLAKE_HTTP_BACKOFF_BASE_SECONDS=1
+
+VULNLAKE_OSV_PYPI_URL=https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip
+VULNLAKE_OSV_MAX_DOWNLOAD_BYTES=134217728
+VULNLAKE_OSV_MAX_EXPANDED_BYTES=536870912
+VULNLAKE_OSV_MAX_MEMBER_BYTES=8388608
+VULNLAKE_OSV_MAX_MEMBERS=100000
 ```
 
 The current public feeds require no credentials.
@@ -623,6 +663,7 @@ make lint
 make test
 make ingest-cisa
 make ingest-epss
+make ingest-osv
 ```
 
 A repeated ingestion against unchanged source content demonstrates idempotency:
@@ -843,7 +884,7 @@ This keeps operating cost and complexity aligned with the workload.
 
 - [x] CISA KEV ingestion
 - [x] FIRST EPSS ingestion
-- [ ] OSV ingestion
+- [x] OSV PyPI ingestion and [live verification](docs/architecture/ADR-001-osv-pypi-bronze.md#verification)
 - [x] checksums
 - [x] immutable source snapshots
 - [x] run metadata
@@ -884,7 +925,7 @@ This keeps operating cost and complexity aligned with the workload.
 ## Phase 5 — Presentation
 
 - [ ] DuckDB analytical queries
-- [ ] dbt lineage
+- [ ] Optional dbt lineage (evaluate after SQL models stabilize)
 - [ ] static dashboard
 - [ ] pipeline-health view
 - [ ] architecture evidence

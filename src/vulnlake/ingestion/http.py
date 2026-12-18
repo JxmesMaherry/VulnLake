@@ -1,22 +1,14 @@
 """Reusable HTTP transport for VulnLake external data sources."""
 
+import math
 import time
 from collections.abc import Callable
 
 import httpx
 
-# These status codes commonly represent temporary conditions where retrying
-# can succeed without changing the request.
-RETRYABLE_STATUS_CODES = frozenset(
-    {
-        408,  # Request Timeout
-        429,  # Too Many Requests
-        500,  # Internal Server Error
-        502,  # Bad Gateway
-        503,  # Service Unavailable
-        504,  # Gateway Timeout
-    }
-)
+# Retry only requests that might succeed without changing the request.
+RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+MAX_RETRY_DELAY_SECONDS = 30.0
 
 
 class SourceHttpClient:
@@ -30,21 +22,14 @@ class SourceHttpClient:
         transport: httpx.BaseTransport | None = None,
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
-        """Configure the reusable source HTTP client.
+        """Configure the client with injectable transport and retry sleeper."""
 
-        ``transport`` and ``sleeper`` are injectable primarily so tests can
-        simulate HTTP behaviour without contacting real external services or
-        actually waiting between retry attempts.
-        """
-
-        if timeout_seconds <= 0:
-            raise ValueError("HTTP timeout must be greater than zero.")
-
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("HTTP timeout must be finite and greater than zero.")
         if max_attempts < 1:
             raise ValueError("HTTP max_attempts must be at least one.")
-
-        if backoff_base_seconds < 0:
-            raise ValueError("HTTP backoff_base_seconds must not be negative.")
+        if not math.isfinite(backoff_base_seconds) or backoff_base_seconds < 0:
+            raise ValueError("HTTP backoff must be finite and non-negative.")
 
         self.timeout_seconds = timeout_seconds
         self.max_attempts = max_attempts
@@ -57,75 +42,114 @@ class SourceHttpClient:
         attempt: int,
         response: httpx.Response | None = None,
     ) -> float:
-        """Calculate the delay before the next retry attempt.
-
-        A numeric Retry-After header is preferred when supplied by the remote
-        service. Otherwise VulnLake falls back to exponential backoff.
-        """
+        """Calculate the retry delay, capping even server-supplied delays."""
 
         if response is not None:
             retry_after = response.headers.get("Retry-After")
-
             if retry_after is not None:
                 try:
-                    parsed_delay = float(retry_after)
-
-                    if parsed_delay >= 0:
-                        return parsed_delay
+                    delay = float(retry_after)
+                    if math.isfinite(delay) and delay >= 0:
+                        return min(delay, MAX_RETRY_DELAY_SECONDS)
                 except ValueError:
-                    # Non-numeric HTTP-date Retry-After values are ignored for
-                    # now; exponential backoff remains deterministic.
+                    # HTTP-date values fall back to exponential backoff.
                     pass
 
-        return self.backoff_base_seconds * (2 ** (attempt - 1))
+        # Cap the exponent before calculation as well as the final delay.
+        delay = self.backoff_base_seconds * (2 ** min(attempt - 1, 30))
+        return min(delay, MAX_RETRY_DELAY_SECONDS)
 
-    def get_bytes(self, url: str) -> bytes:
-        """Retrieve raw bytes from an external source.
+    @staticmethod
+    def _read_bounded(response: httpx.Response, max_bytes: int) -> bytes:
+        """Read a complete source object without buffering an oversized body."""
 
-        Redirects are followed because some public feeds, including EPSS,
-        redirect stable "current" URLs to dated source objects.
+        if response.status_code != 200:
+            raise ValueError("Bounded source download requires HTTP 200.")
 
-        Only transient transport/status failures are retried. Permanent HTTP
-        failures propagate immediately.
+        # We request identity encoding and reject any other response encoding
+        # BEFORE reading. This avoids a second, implicit decompression layer
+        # and preserves the ZIP object as sent by the publisher.
+        encoding = response.headers.get("Content-Encoding", "identity")
+        if encoding.strip().lower() != "identity":
+            raise ValueError("Unexpected HTTP content encoding for bounded source.")
+
+        declared_length = response.headers.get("Content-Length")
+        if declared_length is not None:
+            try:
+                length = int(declared_length)
+            except ValueError as exc:
+                raise ValueError("Invalid source Content-Length.") from exc
+            if not 0 <= length <= max_bytes:
+                raise ValueError("Source download exceeds byte limit.")
+
+        # Content-Length is not always present or trustworthy. Enforce the
+        # actual byte budget as each chunk arrives, before appending it.
+        payload = bytearray()
+        for chunk in response.iter_bytes(chunk_size=64 * 1024):
+            if len(payload) + len(chunk) > max_bytes:
+                raise ValueError("Source download exceeds byte limit.")
+            payload.extend(chunk)
+
+        if declared_length is not None and len(payload) != length:
+            raise ValueError("Source download differs from declared Content-Length.")
+
+        return bytes(payload)
+
+    def get_bytes(self, url: str, *, max_bytes: int | None = None) -> bytes:
+        """Retrieve a source, optionally using a bounded streaming download.
+
+        Legacy CISA and EPSS fetch behaviour remains compatible. The bounded
+        OSV path requires a direct URL: it refuses redirects rather than
+        silently downloading an unexpected or oversized redirected object.
         """
 
+        if max_bytes is not None:
+            if max_bytes <= 0:
+                raise ValueError("Source byte limit must be positive.")
+
+            # Public bulk objects require HTTPS and a direct credential-free
+            # URL. Configuration is trusted; do not accept user-supplied URLs.
+            parsed_url = httpx.URL(url)
+            if (
+                parsed_url.scheme != "https"
+                or not parsed_url.host
+                or parsed_url.userinfo
+                or parsed_url.query
+                or parsed_url.fragment
+            ):
+                raise ValueError("Bounded source requires a direct public HTTPS URL.")
+
+        headers = {"Accept-Encoding": "identity"} if max_bytes is not None else None
         with httpx.Client(
             timeout=self.timeout_seconds,
-            follow_redirects=True,
+            follow_redirects=max_bytes is None,
             transport=self.transport,
+            headers=headers,
         ) as client:
             for attempt in range(1, self.max_attempts + 1):
                 try:
-                    response = client.get(url)
-
-                    should_retry_status = (
-                        response.status_code in RETRYABLE_STATUS_CODES
-                        and attempt < self.max_attempts
-                    )
-
-                    if should_retry_status:
-                        delay = self._backoff_delay(
-                            attempt=attempt,
-                            response=response,
-                        )
-                        self.sleeper(delay)
-                        continue
-
-                    # Permanent failures and exhausted transient failures
-                    # become explicit exceptions.
-                    response.raise_for_status()
-
-                    return response.content
+                    # Open the response as a stream; failed responses and
+                    # oversized payloads are closed without reading the rest.
+                    with client.stream("GET", url) as response:
+                        if (
+                            response.status_code in RETRYABLE_STATUS_CODES
+                            and attempt < self.max_attempts
+                        ):
+                            delay = self._backoff_delay(attempt, response)
+                        else:
+                            response.raise_for_status()
+                            if max_bytes is not None:
+                                return self._read_bounded(response, max_bytes)
+                            return response.read()
 
                 except httpx.TransportError:
-                    # DNS failures, connection resets and similar transport
-                    # problems are retried only while attempts remain.
+                    # Network failures may recover; invalid content will not
+                    # be retried because it is a permanent validation error.
                     if attempt >= self.max_attempts:
                         raise
+                    delay = self._backoff_delay(attempt)
 
-                    delay = self._backoff_delay(attempt=attempt)
-                    self.sleeper(delay)
+                # Release the previous response before waiting to retry.
+                self.sleeper(delay)
 
-        # The loop either returns bytes or raises. This guard protects against
-        # future control-flow changes accidentally returning None.
         raise RuntimeError("HTTP retrieval ended without a result.")

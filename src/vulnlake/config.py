@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -23,6 +24,19 @@ class Settings(BaseSettings):
     epss_scores_url: str = (
         "https://epss.empiricalsecurity.com/" "epss_scores-current.csv.gz"
     )
+
+    # Official OSV per-ecosystem bulk archive; intentionally PyPI-only.
+    # An override must point to a trusted mirror of this same dataset.
+    osv_pypi_url: str = (
+        "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip"
+    )
+
+    # Resource budgets for untrusted bulk downloads and decompression.
+    # These are configurable operational limits, not OSV schema limits.
+    osv_max_download_bytes: int = Field(default=128 * 1024 * 1024, gt=0)
+    osv_max_expanded_bytes: int = Field(default=512 * 1024 * 1024, gt=0)
+    osv_max_member_bytes: int = Field(default=8 * 1024 * 1024, gt=0)
+    osv_max_members: int = Field(default=100_000, gt=0)
 
     # Root of the local medallion data lake.
     data_dir: Path = Path("data")
