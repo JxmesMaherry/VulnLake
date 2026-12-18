@@ -69,13 +69,14 @@ VulnLake is under active development.
 - unit tests
 - integration tests
 - Ruff static analysis
+- [GitHub Actions validation](#continuous-integration) on Python 3.12 and 3.14
 - command-line interface
 - Makefile development commands
 - Git-safe local data storage
 
 ## Next
 
-- CI validation and portable storage boundary
+- portable storage boundary and source lineage
 - canonical CVE and OSV advisory Silver models
 - source deduplication and aliases
 - Parquet storage boundaries
@@ -393,7 +394,7 @@ no valid Bronze snapshot
 exception propagated
 ```
 
-This means future CI and orchestration systems can correctly detect failure while still leaving evidence for debugging.
+This lets callers detect an ingestion failure while preserving evidence for debugging.
 
 ---
 
@@ -433,6 +434,10 @@ This reduces the risk of a process failure leaving a partially written object th
 
 ```text
 VulnLake/
+├── .github/
+│   └── workflows/
+│       └── validate.yml
+│
 ├── data/
 │   ├── bronze/
 │   ├── silver/
@@ -622,6 +627,41 @@ run metadata
 ```
 
 Tests therefore remain deterministic without depending on the availability or current state of public security feeds.
+
+## Continuous integration
+
+The [Validate workflow](.github/workflows/validate.yml) runs when a pull
+request targeting `dev` or `main` opens, reopens or receives new commits.
+It also checks pushes to those branches, including merges. Pushing a feature
+branch alone skips CI. New commits to a PR cancel its superseded run.
+
+Two independent Ubuntu 24.04 jobs check Python 3.12 (the project minimum)
+and 3.14 (the development version). Each has ten minutes to install VulnLake,
+check dependency compatibility, run Ruff and execute the full pytest suite.
+If one version fails, the other can still finish. Package installation needs
+network access. The tests use fixtures and temporary storage and do not
+download live CISA, EPSS or OSV data.
+
+To reproduce a job in a fresh checkout, select either interpreter. Use
+`python3.14` in the first command to check the development version.
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+.venv/bin/python -m pip check
+make lint
+make test
+```
+
+Review both **Lint and test** results in the pull request's **Checks** tab.
+Open the first failing step to distinguish an installation problem from a
+lint or test failure. After merging, check the push run under **Actions → Validate**.
+Requiring these checks before merge is a separate repository setting.
+
+The workflow requests read-only repository contents, disables persisted Git
+credentials and uses no repository secrets or deployment steps. To update
+an action, review the publisher's release, verify its full commit SHA and
+update the SHA and version comment together in a pull request.
 
 ---
 
@@ -1045,6 +1085,8 @@ live verification where appropriate
 commit
      ↓
 pull request
+     ↓
+GitHub Actions validation on both Python versions
      ↓
 dev
      ↓
